@@ -145,6 +145,9 @@ pub use crate::features::wide;
 #[cfg(feature = "fsext")]
 pub use crate::features::fsext;
 
+#[cfg(feature = "fsext")]
+pub use crate::features::masked_stat;
+
 #[cfg(all(unix, feature = "fsxattr"))]
 pub use crate::features::fsxattr;
 

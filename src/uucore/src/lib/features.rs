@@ -43,6 +43,8 @@ pub mod fsext;
 pub mod i18n;
 #[cfg(feature = "lines")]
 pub mod lines;
+#[cfg(feature = "fsext")]
+pub mod masked_stat;
 #[cfg(any(
     feature = "parser",
     feature = "parser-num",
