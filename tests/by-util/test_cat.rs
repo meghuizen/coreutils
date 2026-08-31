@@ -730,6 +730,31 @@ fn test_error_loop() {
 }
 
 #[test]
+#[cfg(unix)]
+#[cfg_attr(wasi_runner, ignore = "WASI: errno/error-message mismatches")]
+fn test_error_directory_without_read_permission() {
+    // cat opens the file before it looks at what it is, and opening a
+    // directory without read permission fails with EACCES. The message has to
+    // stay the one about it being a directory.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("closed");
+    at.set_mode("closed", 0o000);
+    ucmd.arg("closed")
+        .fails()
+        .stderr_is("cat: closed: Is a directory\n");
+}
+
+#[test]
+fn test_error_symlink_to_directory() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("dir");
+    at.symlink_dir("dir", "link");
+    ucmd.arg("link")
+        .fails()
+        .stderr_is("cat: link: Is a directory\n");
+}
+
+#[test]
 fn test_exit_code_is_one_regardless_of_error_count() {
     // cat's exit code must always be 1 when errors occur, matching GNU cat.
     // Counting is problematic, since process exit codes are truncated mod 256 by the OS

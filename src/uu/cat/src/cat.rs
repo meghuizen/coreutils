@@ -11,7 +11,7 @@ use crate::platform::is_safe_overwrite;
 use clap::{Arg, ArgAction, Command};
 use memchr::memchr2;
 use std::ffi::OsString;
-use std::fs::{File, metadata};
+use std::fs::{File, FileType, metadata};
 use std::io::{self, BufWriter, ErrorKind, IsTerminal, Read, Write};
 #[cfg(any(unix, target_os = "wasi"))]
 use std::os::fd::AsFd;
@@ -182,7 +182,6 @@ struct InputHandle<R: FdReadable> {
 enum InputType {
     Directory,
     File,
-    StdIn,
     SymLink,
     #[cfg(unix)]
     BlockDevice,
@@ -359,33 +358,63 @@ fn cat_handle<R: FdReadable>(
 }
 
 fn cat_path(path: &OsString, options: &OutputOptions, state: &mut OutputState) -> CatResult<()> {
-    match get_input_type(path)? {
-        InputType::StdIn => {
-            let stdin = io::stdin();
-            let is_interactive = stdin.is_terminal();
-            if !is_safe_overwrite(&stdin, &io::stdout()) {
-                return Err(CatError::OutputIsInput);
-            }
-            let mut handle = InputHandle {
-                reader: stdin,
-                is_interactive,
-            };
-            cat_handle(&mut handle, options, state)
+    if path == "-" {
+        let stdin = io::stdin();
+        let is_interactive = stdin.is_terminal();
+        if !is_safe_overwrite(&stdin, &io::stdout()) {
+            return Err(CatError::OutputIsInput);
         }
-        InputType::Directory => Err(CatError::IsDirectory),
+        let mut handle = InputHandle {
+            reader: stdin,
+            is_interactive,
+        };
+        return cat_handle(&mut handle, options, state);
+    }
+
+    // Open first and ask the open file what it is. That saves a second walk of
+    // the path, and the answer is guaranteed to be about the file we hold, even
+    // if the path is replaced in the meantime.
+    let file = File::open(path).map_err(|e| open_error(path, e))?;
+    match get_input_type(file.metadata()?.file_type())? {
+        // On Linux opening a directory succeeds and only the read fails, so
+        // stop here to report it the same way as before.
+        InputType::Directory => return Err(CatError::IsDirectory),
         #[cfg(unix)]
-        InputType::Socket => Err(CatError::NoSuchDeviceOrAddress),
-        _ => {
-            let file = File::open(path)?;
-            if !is_safe_overwrite(&file, &io::stdout()) {
-                return Err(CatError::OutputIsInput);
-            }
-            let mut handle = InputHandle {
-                reader: file,
-                is_interactive: false,
-            };
-            cat_handle(&mut handle, options, state)
+        InputType::Socket => return Err(CatError::NoSuchDeviceOrAddress),
+        _ => {}
+    }
+    if !is_safe_overwrite(&file, &io::stdout()) {
+        return Err(CatError::OutputIsInput);
+    }
+    let mut handle = InputHandle {
+        reader: file,
+        is_interactive: false,
+    };
+    cat_handle(&mut handle, options, state)
+}
+
+/// Turns a failed `File::open` into the error `cat` reports for that path.
+///
+/// Some file types cannot be opened at all: a socket on any Unix, and a
+/// directory on Windows. Look at the path in that case so those keep the
+/// message they had when the type was read from the path up front.
+fn open_error(path: &OsString, error: io::Error) -> CatError {
+    if let Some(raw_error) = error.raw_os_error() {
+        // On Unix-like systems, the error code for "Too many levels of symbolic links" is 40 (ELOOP).
+        // we want to provide a proper error message in this case.
+        #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
+        let too_many_symlink_code = 40;
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+        let too_many_symlink_code = 62;
+        if raw_error == too_many_symlink_code {
+            return CatError::TooManySymlinks;
         }
+    }
+    match metadata(path).map(|md| md.file_type()) {
+        Ok(ft) if ft.is_dir() => CatError::IsDirectory,
+        #[cfg(unix)]
+        Ok(ft) if ft.is_socket() => CatError::NoSuchDeviceOrAddress,
+        _ => error.into(),
     }
 }
 
@@ -421,33 +450,12 @@ where
     ))
 }
 
-/// Classifies the `InputType` of file at `path` if possible
+/// Classifies the `InputType` of an opened file
 ///
 /// # Arguments
 ///
-/// * `path` - Path on a file system to classify metadata
-fn get_input_type(path: &OsString) -> CatResult<InputType> {
-    if path == "-" {
-        return Ok(InputType::StdIn);
-    }
-
-    let ft = match metadata(path) {
-        Ok(md) => md.file_type(),
-        Err(e) => {
-            if let Some(raw_error) = e.raw_os_error() {
-                // On Unix-like systems, the error code for "Too many levels of symbolic links" is 40 (ELOOP).
-                // we want to provide a proper error message in this case.
-                #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
-                let too_many_symlink_code = 40;
-                #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-                let too_many_symlink_code = 62;
-                if raw_error == too_many_symlink_code {
-                    return Err(CatError::TooManySymlinks);
-                }
-            }
-            return Err(e.into());
-        }
-    };
+/// * `ft` - the file type reported by `fstat` on the open file
+fn get_input_type(ft: FileType) -> CatResult<InputType> {
     match ft {
         #[cfg(unix)]
         ft if ft.is_block_device() => Ok(InputType::BlockDevice),
