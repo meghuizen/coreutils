@@ -352,23 +352,16 @@ impl<'a> StyleManager<'a> {
             return None;
         }
 
-        let mut existence_cache: Option<bool> = None;
-        let mut entry_exists =
-            || -> bool { *existence_cache.get_or_insert_with(|| path.path().exists()) };
-
+        // No file type means the stat behind it failed, so the name does not resolve.
         let Some(file_type) = path.file_type() else {
-            if self.has_indicator_style(Indicator::MissingFile) && !entry_exists() {
+            if self.has_indicator_style(Indicator::MissingFile) {
                 return Some(Indicator::MissingFile);
             }
             return None;
         };
 
         if file_type.is_symlink() {
-            return self.indicator_for_symlink(&mut entry_exists);
-        }
-
-        if self.has_indicator_style(Indicator::MissingFile) && !entry_exists() {
-            return Some(Indicator::MissingFile);
+            return self.indicator_for_symlink(path);
         }
 
         if file_type.is_file() {
@@ -380,11 +373,12 @@ impl<'a> StyleManager<'a> {
         }
     }
 
-    fn indicator_for_symlink(&self, entry_exists: &mut dyn FnMut() -> bool) -> Option<Indicator> {
+    fn indicator_for_symlink(&self, path: &PathData) -> Option<Indicator> {
         let orphan_enabled = self.has_indicator_style(Indicator::OrphanedSymbolicLink);
         let missing_enabled = self.has_indicator_style(Indicator::MissingFile);
         let needs_target_state = self.ln_color_from_target || orphan_enabled;
-        let target_missing = needs_target_state && !entry_exists();
+        // `exists` follows the link, so it tells us whether the target resolves.
+        let target_missing = needs_target_state && !path.path().exists();
 
         if target_missing {
             let orphan_raw = self.indicator_codes.get(&Indicator::OrphanedSymbolicLink);
@@ -831,6 +825,34 @@ mod tests {
         let colors = LsColors::from_string("ex=01;32");
         let manager = style_manager(&colors, FxHashMap::default());
         assert!(manager.has_indicator_style(Indicator::ExecutableFile));
+    }
+
+    /// An entry whose type cannot be determined from the directory read - a
+    /// `DT_UNKNOWN` `d_type`, as XFS with `ftype=0` or NFSv3 report - falls back
+    /// to a stat. When that stat also fails the name does not resolve, so `mi`
+    /// applies; no extra existence probe is needed to decide that.
+    #[test]
+    fn missing_indicator_applies_when_file_type_is_unknown() {
+        let matches = crate::uu_app().try_get_matches_from(["ls"]).unwrap();
+        let config = crate::Config::from(&matches, None).unwrap();
+        let path = crate::PathData::new(
+            std::path::Path::new("/nonexistent-uutils-ls-color-probe").into(),
+            None,
+            None,
+            &config,
+            false,
+            false,
+        );
+        assert!(path.file_type().is_none());
+
+        let colors = LsColors::empty();
+        let mut indicator_codes = FxHashMap::default();
+        indicator_codes.insert(Indicator::MissingFile, "01;31".to_string());
+        let manager = style_manager(&colors, indicator_codes);
+        assert_eq!(
+            manager.indicator_for_raw_code(&path),
+            Some(Indicator::MissingFile)
+        );
     }
 
     #[test]
