@@ -12,6 +12,8 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirEntry, File};
 use std::io::{self, BufRead, BufReader, Write, stdout};
+#[cfg(all(unix, not(target_os = "redox")))]
+use std::os::fd::AsFd;
 #[cfg(not(windows))]
 use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
@@ -363,19 +365,6 @@ fn read_block_size(s: Option<&str>, diag_args: Option<&[OsString]>) -> UResult<u
 }
 
 #[cfg(all(unix, not(target_os = "redox")))]
-fn time_from_raw_stat(
-    entry_stat: &uucore::safe_traversal::Metadata,
-    time: MetadataTimeField,
-) -> Option<SystemTime> {
-    match time {
-        MetadataTimeField::Modification => entry_stat.modified(),
-        MetadataTimeField::Access => entry_stat.accessed(),
-        MetadataTimeField::Change => entry_stat.changed(),
-        MetadataTimeField::Birth => None,
-    }
-}
-
-#[cfg(all(unix, not(target_os = "redox")))]
 // Implement safe_du on Unix (except Redox which lacks full stat support)
 // This is done for TOCTOU safety
 fn safe_du(
@@ -463,16 +452,22 @@ fn safe_du(
         }
     };
 
-    'file_loop: for entry_name in entries {
-        const S_IFMT: u32 = 0o170_000;
-        const S_IFDIR: u32 = 0o040_000;
-        const S_IFLNK: u32 = 0o120_000;
+    // One stat per entry, asked for in one go. On Linux with the io-uring
+    // feature this is a single io_uring_enter for the whole directory instead
+    // of one statx syscall per name; everywhere else, and wherever a ring is
+    // not available, it is the same loop of stats as before.
+    let stats = masked_stat::stat_batch(
+        dir_fd.as_fd(),
+        &entries,
+        Follow::No,
+        stat_mask(options.time),
+    );
 
-        // First get the lstat (without following symlinks) to check if it's a symlink
-        let lstat = match dir_fd.stat_at(&entry_name, SymlinkBehavior::NoFollow) {
-            Ok(stat) => stat,
+    'file_loop: for (entry_name, fields) in entries.iter().zip(stats) {
+        let fields = match fields {
+            Ok(fields) => fields,
             Err(e) => {
-                let entry_path = path.join(&entry_name);
+                let entry_path = path.join(entry_name);
                 print_tx.send(Err(e.map_err_context(
                     || translate!("du-error-cannot-access", "path" => entry_path.quote()),
                 )))?;
@@ -480,61 +475,35 @@ fn safe_du(
             }
         };
 
-        // Check if it's a symlink
-        #[allow(clippy::unnecessary_cast)]
-        let is_symlink = (lstat.st_mode as u32 & S_IFMT) == S_IFLNK;
-
         // Handle symlinks with -L option
         // For safe traversal with -L, we skip symlinks to directories entirely
         // and let the non-safe traversal handle them at the top level
-        if is_symlink && options.dereference == Deref::All {
+        if fields.is_symlink == Some(true) && options.dereference == Deref::All {
             // Skip symlinks to directories when using safe traversal with -L
             // They will be handled by regular traversal
             continue;
         }
 
-        #[allow(clippy::unnecessary_cast)]
-        let is_dir = (lstat.st_mode as u32 & S_IFMT) == S_IFDIR;
-        let entry_stat = lstat;
-
-        #[allow(clippy::unnecessary_cast)]
-        let file_info = (entry_stat.st_ino != 0).then_some(FileInfo {
-            file_id: entry_stat.st_ino as u128,
-            dev_id: entry_stat.st_dev as u64,
+        let is_dir = fields.is_dir == Some(true);
+        let inode = fields.inode.unwrap_or_default();
+        let file_info = (inode != 0).then_some(FileInfo {
+            file_id: u128::from(inode),
+            dev_id: fields.device.unwrap_or_default(),
         });
 
-        let safe_metadata = uucore::safe_traversal::Metadata::from_stat(entry_stat);
-        let latest_time = options
-            .time
-            .and_then(|time| time_from_raw_stat(&safe_metadata, time));
-
-        // For safe traversal, we need to handle stats differently
-        // We can't use std::fs::Metadata since that requires the full path
-        let this_stat = if is_dir {
-            // For directories, recurse using safe_du
-            Stat {
-                path: path.join(&entry_name),
-                size: 0,
-                #[allow(clippy::unnecessary_cast)]
-                blocks: entry_stat.st_blocks as u64,
-                inodes: 1,
-                inode: file_info,
-                is_dir: true,
-                latest_time,
-            }
-        } else {
-            // For files
-            Stat {
-                path: path.join(&entry_name),
-                #[allow(clippy::unnecessary_cast)]
-                size: entry_stat.st_size as u64,
-                #[allow(clippy::unnecessary_cast)]
-                blocks: entry_stat.st_blocks as u64,
-                inodes: 1,
-                inode: file_info,
-                is_dir: false,
-                latest_time,
-            }
+        let this_stat = Stat {
+            path: path.join(entry_name),
+            // A directory's own size is not counted; the entries under it are.
+            size: if is_dir {
+                0
+            } else {
+                fields.size.unwrap_or_default()
+            },
+            blocks: fields.blocks.unwrap_or_default(),
+            inodes: 1,
+            inode: file_info,
+            is_dir,
+            latest_time: fields.time,
         };
 
         // Check excludes

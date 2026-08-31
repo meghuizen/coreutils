@@ -51,6 +51,10 @@ uucore = { workspace = true, features = ["benchmark"] }
 
 [features]
 diagnostics = ["uucore/diagnostics"]
+# Batch a directory's stat calls through io_uring where the kernel allows a
+# ring. Off by default and measured slower than the plain syscalls; see
+# `feat_io_uring` in the workspace manifest.
+io-uring = ["uucore/io-uring"]
 
 [lints]
 workspace = true

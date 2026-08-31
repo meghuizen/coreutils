@@ -1223,6 +1223,45 @@ fn test_du_time_directory() {
     assert!(stdout.contains("2023-01-01 00:00\td\n"), "{stdout}");
 }
 
+/// A directory reached by walking a tree used to have no birth time at all,
+/// because the walk read a plain `stat`, which does not carry one. It reads a
+/// `statx` now, so the birth time is there.
+#[cfg(all(unix, feature = "touch"))]
+#[test]
+fn test_du_time_birth_on_a_subdirectory() {
+    if !birth_supported() {
+        return;
+    }
+    let ts = TestScenario::new(util_name!());
+    let at = &ts.fixtures;
+
+    at.mkdir_all("d/sub");
+    at.touch("d/sub/f");
+
+    let result = ts.ucmd().arg("--time=birth").arg("d").succeeds();
+    assert!(
+        !result.stdout_str().contains("???"),
+        "no birth time for the subdirectory: {}",
+        result.stdout_str()
+    );
+}
+
+/// More entries than fit in one io_uring submission, so the walk has to make
+/// several rounds and still count every file exactly once.
+#[test]
+fn test_du_directory_larger_than_one_batch() {
+    let ts = TestScenario::new(util_name!());
+    let at = &ts.fixtures;
+
+    at.mkdir("many");
+    for i in 0..600 {
+        at.touch(format!("many/f{i}"));
+    }
+
+    let result = ts.ucmd().arg("--inodes").arg("-s").arg("many").succeeds();
+    result.stdout_only("601\tmany\n");
+}
+
 #[cfg(feature = "touch")]
 #[test]
 fn test_du_time_directory_nested() {
