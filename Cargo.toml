@@ -72,6 +72,19 @@ selinux = ["dep:selinux"]
 # crate declares is there for building that crate on its own, and is
 # deliberately not listed here.
 feat_diagnostics = ["uucore/diagnostics"]
+# "feat_io_uring" == batch the per-entry stat calls of a directory walk through
+# io_uring instead of paying one syscall each. Linux only, and off by default.
+#
+# It removes almost every stat syscall from a `du` walk and is still slower
+# than the syscalls it removed: the kernel cannot look up a path without
+# blocking, so each IORING_OP_STATX goes to an io-wq worker thread, and that
+# handoff costs more than a syscall. Measured on ext4: `du -s /usr` drops from
+# 84,535 statx calls to 7,214 io_uring_enter calls and gets about 2.4x slower.
+#
+# A ring is also unavailable under Docker's default seccomp profile, on kernels
+# with kernel.io_uring_disabled set, on gVisor and on Android. When it is
+# unavailable the plain loop is used without a word.
+feat_io_uring = ["uucore/io-uring"]
 ## Optional feature for stdbuf
 # "feat_external_libstdbuf" == use an external libstdbuf.so for stdbuf instead of embedding it
 feat_external_libstdbuf = ["stdbuf/feat_external_libstdbuf"]
@@ -448,6 +461,7 @@ icu_decimal = { version = "2.0.0", default-features = false }
 icu_locale = { version = "2.0.0", default-features = false }
 icu_provider = { version = "2.0.0", default-features = false }
 indicatif = "0.18.0"
+io-uring = "0.7.14"
 itertools = "0.15.0"
 itoa = "1.0.15"
 jiff = "0.2.18"

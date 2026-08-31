@@ -116,6 +116,7 @@ walkdir = { workspace = true, optional = true }
 xattr = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true, optional = true }
 procfs = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -176,6 +177,10 @@ i18n-datetime = [
   "jiff-icu",
   "jiff",
 ]
+# Batch the stat calls of a directory walk through io_uring. Linux only; a
+# ring that cannot be created is not an error, the plain loop is used. Off by
+# default: see `feat_io_uring` in the workspace manifest for why.
+io-uring = ["dep:io-uring"]
 mode = ["libc"]
 perms = ["entries", "libc", "walkdir"]
 buf-copy = []
