@@ -1295,6 +1295,57 @@ fn test_du_time_directory_nested() {
     assert!(stdout.contains("2023-01-01 00:00\td\n"), "{stdout}");
 }
 
+/// A nested directory whose own mtime is the newest thing in its subtree still
+/// reports that time, and it still propagates to the parent.
+#[cfg(feature = "touch")]
+#[test]
+fn test_du_time_directory_newer_than_its_contents() {
+    let ts = TestScenario::new(util_name!());
+    let at = &ts.fixtures;
+
+    at.mkdir_all("d/sub");
+    at.touch("d/sub/old");
+
+    // Oldest first, so touching a directory does not disturb the one above it.
+    for (path, stamp) in [
+        ("d/sub/old", "202001010000"),
+        ("d/sub", "202301010000"),
+        ("d", "202101010000"),
+    ] {
+        ts.ccmd("touch")
+            .env("TZ", "UTC")
+            .arg("-m")
+            .arg("-t")
+            .arg(stamp)
+            .arg(at.plus(path))
+            .succeeds();
+    }
+
+    let result = ts
+        .ucmd()
+        .env("TZ", "UTC")
+        .arg("--time")
+        .arg("-a")
+        .arg("d")
+        .succeeds();
+    let stdout = result.stdout_str();
+
+    #[cfg(not(windows))]
+    {
+        assert!(stdout.contains("2020-01-01 00:00\td/sub/old\n"), "{stdout}");
+        assert!(stdout.contains("2023-01-01 00:00\td/sub\n"), "{stdout}");
+    }
+    #[cfg(windows)]
+    {
+        assert!(
+            stdout.contains("2020-01-01 00:00\td\\sub\\old\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("2023-01-01 00:00\td\\sub\n"), "{stdout}");
+    }
+    assert!(stdout.contains("2023-01-01 00:00\td\n"), "{stdout}");
+}
+
 #[cfg(feature = "touch")]
 #[test]
 fn test_du_time_atime() {

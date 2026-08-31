@@ -3,14 +3,14 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 //
-// spell-checker:ignore fstatat openat dirfd
+// spell-checker:ignore fstatat openat dirfd unrequested
 
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::PossibleValue};
 use glob::{Pattern, PatternError};
 use rustc_hash::FxHashSet as HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirEntry, File, Metadata};
+use std::fs::{self, DirEntry, File};
 use std::io::{self, BufRead, BufReader, Write, stdout};
 #[cfg(not(windows))]
 use std::os::unix::fs::MetadataExt;
@@ -26,8 +26,11 @@ use thiserror::Error;
 use uucore::diagnostics::OptionValue;
 use uucore::display::{Quotable, print_verbatim};
 use uucore::error::{FromIo, UError, UResult, USimpleError, set_exit_code};
-use uucore::fsext::{MetadataTimeField, metadata_get_time};
+use uucore::fsext::MetadataTimeField;
 use uucore::line_ending::LineEnding;
+#[cfg(windows)]
+use uucore::masked_stat::StatFields;
+use uucore::masked_stat::{self, Follow, StatMask};
 #[cfg(all(unix, not(target_os = "redox")))]
 use uucore::safe_traversal::{DirFd, SymlinkBehavior};
 use uucore::translate;
@@ -128,8 +131,20 @@ struct Stat {
     blocks: u64,
     inodes: u64,
     inode: Option<FileInfo>,
-    metadata: Metadata,
+    is_dir: bool,
     latest_time: Option<SystemTime>,
+}
+
+/// The only metadata du ever looks at. Everything else - the mode, the owner,
+/// the link count, the timestamps it is not printing - is left unrequested.
+fn stat_mask(time: Option<MetadataTimeField>) -> StatMask {
+    StatMask {
+        file_type: true,
+        size: true,
+        blocks: true,
+        id: true,
+        time,
+    }
 }
 
 impl Stat {
@@ -145,31 +160,38 @@ impl Stat {
             Deref::None => false,
         };
 
-        let metadata = if should_dereference {
-            // Get metadata, following symbolic links if necessary
-            fs::metadata(path)
-        } else if let Some(dir_entry) = dir_entry {
-            // Get metadata directly from the DirEntry, which is faster on Windows
-            dir_entry.metadata()
-        } else {
-            // Get metadata from the filesystem without following symbolic links
-            fs::symlink_metadata(path)
-        }?;
+        let mask = stat_mask(options.time);
+        let fields = match (should_dereference, dir_entry) {
+            // Follow symbolic links.
+            (true, _) => masked_stat::stat(path, Follow::Yes, mask)?,
+            // On Windows the DirEntry already carries the metadata, which beats
+            // asking the filesystem again. Everywhere else this is the same
+            // lstat as the branch below.
+            #[cfg(windows)]
+            (false, Some(dir_entry)) => StatFields::from_metadata(&dir_entry.metadata()?, mask),
+            (false, _) => masked_stat::stat(path, Follow::No, mask)?,
+        };
 
-        let file_info = get_file_info(path, &metadata);
-        let blocks = get_blocks(path, &metadata);
-        let latest_time = options
-            .time
-            .and_then(|time| metadata_get_time(&metadata, time));
+        // masked_stat answers `Some` for every field the mask asked for, so
+        // `stat_mask` above and this block have to be kept in step. `time` is
+        // the one field that can legitimately be absent, when the filesystem
+        // does not store the timestamp that was requested. `is_dir` is compared
+        // rather than defaulted: du branches on it, so a missing answer must not
+        // quietly read as "not a directory".
+        let is_dir = fields.is_dir == Some(true);
+        let size = fields.size.unwrap_or_default();
+        let blocks = fields.blocks.unwrap_or_default();
+        let inode = fields.inode.unwrap_or_default();
+        let device = fields.device.unwrap_or_default();
 
         Ok(Self {
             path: path.to_path_buf(),
-            size: if metadata.is_dir() { 0 } else { metadata.len() },
-            blocks,
+            size: if is_dir { 0 } else { size },
+            blocks: get_blocks(path, blocks),
             inodes: 1,
-            inode: file_info,
-            metadata,
-            latest_time,
+            inode: get_file_info(path, inode, device),
+            is_dir,
+            latest_time: fields.time,
         })
     }
 
@@ -192,11 +214,18 @@ impl Stat {
 
         let blocks = safe_metadata.blocks();
 
-        // Create a temporary std::fs::Metadata by reading the same path
-        // This is still needed for compatibility but should work since we're dealing with
-        // the root path which should be accessible
-        let std_metadata = fs::symlink_metadata(full_path)?;
-        let latest_time = time.and_then(|time| metadata_get_time(&std_metadata, time));
+        // The fd gave us everything except the timestamp, so only --time needs
+        // to look at the path again, and then only for that one field.
+        let latest_time = match time {
+            Some(time) => {
+                let mask = StatMask {
+                    time: Some(time),
+                    ..StatMask::default()
+                };
+                masked_stat::stat(full_path, Follow::No, mask)?.time
+            }
+            None => None,
+        };
 
         Ok(Self {
             path: full_path.to_path_buf(),
@@ -208,15 +237,15 @@ impl Stat {
             blocks,
             inodes: 1,
             inode: file_info_option,
-            metadata: std_metadata,
+            is_dir: safe_metadata.is_dir(),
             latest_time,
         })
     }
 }
 
 #[cfg(not(windows))]
-fn get_blocks(_path: &Path, metadata: &Metadata) -> u64 {
-    metadata.blocks()
+fn get_blocks(_path: &Path, blocks: u64) -> u64 {
+    blocks
 }
 
 // `File::open()` alone cannot open directories on Windows (`CreateFile`
@@ -231,7 +260,7 @@ fn open_for_query(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn get_blocks(path: &Path, _metadata: &Metadata) -> u64 {
+fn get_blocks(path: &Path, _blocks: u64) -> u64 {
     let mut size_on_disk = 0;
 
     // bind file so it stays in scope until end of function
@@ -264,15 +293,15 @@ fn get_blocks(path: &Path, _metadata: &Metadata) -> u64 {
     clippy::unnecessary_wraps,
     reason = "fn sig must match on all platforms"
 )]
-fn get_file_info(_path: &Path, metadata: &Metadata) -> Option<FileInfo> {
+fn get_file_info(_path: &Path, inode: u64, device: u64) -> Option<FileInfo> {
     Some(FileInfo {
-        file_id: metadata.ino() as u128,
-        dev_id: metadata.dev(),
+        file_id: u128::from(inode),
+        dev_id: device,
     })
 }
 
 #[cfg(windows)]
-fn get_file_info(path: &Path, _metadata: &Metadata) -> Option<FileInfo> {
+fn get_file_info(path: &Path, _inode: u64, _device: u64) -> Option<FileInfo> {
     let mut result = None;
 
     let Ok(file) = open_for_query(path) else {
@@ -365,18 +394,7 @@ fn safe_du(
     // in which case we fall back to opening it directly with a DirFd.
     let initial_stat = initial_stat.unwrap_or_else(|| Stat::new(path, None, options));
     let mut my_stat = match initial_stat {
-        Ok(mut s) => {
-            // For subdirectories the `metadata` field is a cheap placeholder (the
-            // parent directory's metadata). It is only consulted by `--time`, so we
-            // only pay for a real stat of this entry when time reporting is asked for.
-            if options.time.is_some()
-                && parent_fd.is_some()
-                && let Ok(md) = fs::symlink_metadata(&s.path)
-            {
-                s.metadata = md;
-            }
-            s
-        }
+        Ok(s) => s,
         Err(_e) => {
             // Only the root path can reach this branch (subdirectories always pass a
             // valid stat). Try using our DirFd method for the root directory.
@@ -411,7 +429,7 @@ fn safe_du(
             }
         }
     };
-    if !my_stat.metadata.is_dir() {
+    if !my_stat.is_dir {
         return Ok(my_stat);
     }
 
@@ -501,9 +519,7 @@ fn safe_du(
                 blocks: entry_stat.st_blocks as u64,
                 inodes: 1,
                 inode: file_info,
-                // We need a fake metadata - create one from symlink_metadata of parent
-                // This is a workaround since we can't get real metadata without the full path
-                metadata: my_stat.metadata.clone(),
+                is_dir: true,
                 latest_time,
             }
         } else {
@@ -516,7 +532,7 @@ fn safe_du(
                 blocks: entry_stat.st_blocks as u64,
                 inodes: 1,
                 inode: file_info,
-                metadata: my_stat.metadata.clone(),
+                is_dir: false,
                 latest_time,
             }
         };
@@ -623,16 +639,12 @@ fn du_regular(
     let symlink_depth = symlink_depth.unwrap_or(0);
 
     // Add current directory to ancestors if it's a directory
-    let my_inode = if my_stat.metadata.is_dir() {
-        my_stat.inode
-    } else {
-        None
-    };
+    let my_inode = if my_stat.is_dir { my_stat.inode } else { None };
 
     if let Some(inode) = my_inode {
         ancestors.insert(inode);
     }
-    if my_stat.metadata.is_dir() {
+    if my_stat.is_dir {
         let read = match fs::read_dir(&my_stat.path) {
             Ok(read) => read,
             Err(e) => {
@@ -676,7 +688,7 @@ fn du_regular(
                             // Check if symlink with -L points to an ancestor (cycle detection)
                             if is_symlink
                                 && options.dereference == Deref::All
-                                && this_stat.metadata.is_dir()
+                                && this_stat.is_dir
                                 && let Some(inode) = this_stat.inode
                                 && ancestors.contains(&inode)
                             {
@@ -714,7 +726,7 @@ fn du_regular(
                                 seen_inodes.insert(inode);
                             }
 
-                            if this_stat.metadata.is_dir() {
+                            if this_stat.is_dir {
                                 if options.one_file_system
                                     && let (Some(this_inode), Some(my_inode)) =
                                         (this_stat.inode, my_stat.inode)
