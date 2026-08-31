@@ -1631,6 +1631,39 @@ fn test_ls_dangling_symlink_ln_and_missing_colors() {
 }
 
 #[test]
+fn test_ls_color_dangling_symlink_uses_orphan_color() {
+    let ts = TestScenario::new(util_name!());
+    let at = &ts.fixtures;
+    at.symlink_file("nowhere", "dangling");
+
+    ts.ucmd()
+        .env("LS_COLORS", "di=34:ln=36:mi=01;31:or=01;35")
+        .arg("--color=always")
+        .arg("-1")
+        .arg("dangling")
+        .succeeds()
+        .stdout_only("\x1b[0m\x1b[01;35mdangling\x1b[0m\n");
+}
+
+#[test]
+fn test_ls_color_existing_entry_is_not_missing() {
+    let ts = TestScenario::new(util_name!());
+    let at = &ts.fixtures;
+    at.touch("regular");
+    at.mkdir("subdir");
+    at.symlink_file("regular", "link");
+
+    // `mi` describes names that do not resolve, so entries read from a
+    // directory must never pick it up.
+    ts.ucmd()
+        .env("LS_COLORS", "di=34:ln=36:mi=01;31:or=01;35")
+        .arg("--color=always")
+        .arg("-1")
+        .succeeds()
+        .stdout_only("\x1b[0m\x1b[36mlink\x1b[0m\nregular\n\x1b[34msubdir\x1b[0m\n");
+}
+
+#[test]
 /// Mirrors GNU `tests/ls/ls-misc.pl::sl-dangle7`.
 fn test_ls_dangling_symlink_blank_or_still_emits_reset() {
     let ts = TestScenario::new(util_name!());
@@ -7714,6 +7747,37 @@ fn test_no_extra_stat_without_recursion() {
         return; // strace unavailable, e.g. restricted ptrace in a container
     };
     assert_eq!(count, 1, "expected a single stat of the directory operand");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_no_existence_probe_for_missing_color() {
+    use std::process::Command;
+
+    let scene = TestScenario::new(util_name!());
+    scene.fixtures.touch("some-file");
+
+    let output = Command::new("strace")
+        .args(["-qq", "-e", "trace=stat,statx,lstat,newfstatat"])
+        .arg(&scene.bin_path)
+        .arg(scene.util_name.as_str())
+        .args(["--color=always", "-1", "."])
+        // Nothing here depends on mode bits, so the entry needs no stat at all.
+        .env(
+            "LS_COLORS",
+            "ex=00:su=00:sg=00:mh=00:st=00:ow=00:tw=00:ca=00:di=34:mi=01;31",
+        )
+        .current_dir(scene.fixtures.as_string())
+        .output();
+    let Ok(output) = output else {
+        return; // strace unavailable, e.g. restricted ptrace in a container
+    };
+    let trace = String::from_utf8_lossy(&output.stderr);
+    if !trace.contains('(') {
+        return;
+    }
+    let count = trace.lines().filter(|l| l.contains("some-file")).count();
+    assert_eq!(count, 0, "expected no stat of an entry read from the dir");
 }
 
 #[cfg(target_os = "linux")]
