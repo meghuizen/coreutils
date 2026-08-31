@@ -110,10 +110,13 @@ impl From<SafeTraversalError> for io::Error {
     }
 }
 
-// Helper function to read directory entries using nix
-fn read_dir_entries(fd: &OwnedFd) -> io::Result<Vec<OsString>> {
-    let mut entries = Vec::new();
-
+// Helper function to walk directory entries using nix, skipping "." and "..".
+// The callback also gets the `d_type` byte the kernel returned, or `None` when
+// the filesystem did not report one (DT_UNKNOWN).
+fn for_each_dir_entry<F>(fd: &OwnedFd, mut callback: F) -> io::Result<()>
+where
+    F: FnMut(&OsStr, Option<FileType>),
+{
     // Duplicate the fd for Dir (it takes ownership)
     let dup_fd = nix::unistd::dup(fd).map_err(|e| io::Error::from_raw_os_error(e as i32))?;
     let mut dir = Dir::from_fd(dup_fd).map_err(|e| io::Error::from_raw_os_error(e as i32))?;
@@ -122,10 +125,26 @@ fn read_dir_entries(fd: &OwnedFd) -> io::Result<Vec<OsString>> {
         let name = entry.file_name();
         let name_os = OsStr::from_bytes(name.to_bytes());
         if name_os != "." && name_os != ".." {
-            entries.push(name_os.to_os_string());
+            callback(name_os, entry.file_type().map(FileType::from_dir_type));
         }
     }
 
+    Ok(())
+}
+
+// Helper function to read directory entries using nix
+fn read_dir_entries(fd: &OwnedFd) -> io::Result<Vec<OsString>> {
+    let mut entries = Vec::new();
+    for_each_dir_entry(fd, |name, _| entries.push(name.to_os_string()))?;
+    Ok(entries)
+}
+
+// Helper function to read directory entries together with their `d_type`
+fn read_dir_entries_with_types(fd: &OwnedFd) -> io::Result<Vec<(OsString, Option<FileType>)>> {
+    let mut entries = Vec::new();
+    for_each_dir_entry(fd, |name, file_type| {
+        entries.push((name.to_os_string(), file_type));
+    })?;
     Ok(entries)
 }
 
@@ -222,13 +241,23 @@ impl DirFd {
 
     /// Read directory entries
     pub fn read_dir(&self) -> io::Result<Vec<OsString>> {
-        read_dir_entries(&self.fd).map_err(|e| {
-            SafeTraversalError::ReadDirFailed {
-                path: translate!("safe-traversal-directory").into(),
-                source: e,
-            }
-            .into()
-        })
+        read_dir_entries(&self.fd).map_err(Self::read_dir_error)
+    }
+
+    /// Read directory entries together with the file type the kernel reported.
+    ///
+    /// The type is `None` when the filesystem does not fill in `d_type`; the
+    /// caller then has to stat the entry to learn what it is.
+    pub fn read_dir_with_types(&self) -> io::Result<Vec<(OsString, Option<FileType>)>> {
+        read_dir_entries_with_types(&self.fd).map_err(Self::read_dir_error)
+    }
+
+    fn read_dir_error(source: io::Error) -> io::Error {
+        SafeTraversalError::ReadDirFailed {
+            path: translate!("safe-traversal-directory").into(),
+            source,
+        }
+        .into()
     }
 
     /// Remove a file or empty directory relative to this directory
@@ -693,6 +722,16 @@ pub enum FileType {
 }
 
 impl FileType {
+    /// Build from the `d_type` byte a directory read returned.
+    fn from_dir_type(dir_type: nix::dir::Type) -> Self {
+        match dir_type {
+            nix::dir::Type::Directory => Self::Directory,
+            nix::dir::Type::File => Self::RegularFile,
+            nix::dir::Type::Symlink => Self::Symlink,
+            _ => Self::Other,
+        }
+    }
+
     pub fn from_mode(mode: libc::mode_t) -> Self {
         match mode & libc::S_IFMT {
             libc::S_IFDIR => Self::Directory,
@@ -1094,6 +1133,50 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(entries.contains(&OsString::from("file1")));
         assert!(entries.contains(&OsString::from("file2")));
+    }
+
+    #[test]
+    fn test_dirfd_read_dir_with_types() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("file1"), "content1").unwrap();
+        fs::create_dir(temp_dir.path().join("subdir")).unwrap();
+        symlink("file1", temp_dir.path().join("link1")).unwrap();
+
+        let dir_fd = DirFd::open(temp_dir.path(), SymlinkBehavior::Follow).unwrap();
+        let entries = dir_fd.read_dir_with_types().unwrap();
+
+        assert_eq!(entries.len(), 3);
+        for (name, file_type) in entries {
+            let expected = match name.to_str().unwrap() {
+                "file1" => FileType::RegularFile,
+                "subdir" => FileType::Directory,
+                "link1" => FileType::Symlink,
+                other => panic!("unexpected entry {other}"),
+            };
+            // On a filesystem that does not fill in d_type this is None; the
+            // temporary directory here is on one that does.
+            assert_eq!(file_type, Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_file_type_from_dir_type() {
+        assert_eq!(
+            FileType::from_dir_type(nix::dir::Type::Directory),
+            FileType::Directory
+        );
+        assert_eq!(
+            FileType::from_dir_type(nix::dir::Type::File),
+            FileType::RegularFile
+        );
+        assert_eq!(
+            FileType::from_dir_type(nix::dir::Type::Symlink),
+            FileType::Symlink
+        );
+        assert_eq!(
+            FileType::from_dir_type(nix::dir::Type::Socket),
+            FileType::Other
+        );
     }
 
     #[test]

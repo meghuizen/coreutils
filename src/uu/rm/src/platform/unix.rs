@@ -16,7 +16,7 @@ use std::path::Path;
 use uucore::display::Quotable;
 use uucore::error::{FromIo, strip_errno};
 use uucore::prompt_yes;
-use uucore::safe_traversal::{DirFd, SymlinkBehavior};
+use uucore::safe_traversal::{DirFd, FileType, SymlinkBehavior};
 use uucore::show_error;
 use uucore::translate;
 
@@ -211,25 +211,34 @@ fn handle_permission_denied(
 }
 
 /// Helper to handle unlink operation with error reporting
+///
+/// `trust_entry_type` says `is_dir` came from the directory read and was not
+/// confirmed by a stat, so a failure that shows the type was wrong asks for a
+/// recheck instead of reporting a confusing error.
+#[cfg(not(target_os = "redox"))]
 fn handle_unlink(
     dir_fd: &DirFd,
     entry_name: &OsStr,
     entry_path: &Path,
     is_dir: bool,
+    trust_entry_type: bool,
     options: &Options,
-) -> bool {
+) -> EntryOutcome {
     if let Err(e) = dir_fd.unlink_at(entry_name, is_dir) {
+        if trust_entry_type && entry_needs_recheck(&e, is_dir) {
+            return EntryOutcome::Recheck;
+        }
         let e = e
             .map_err_context(|| translate!("rm-error-cannot-remove", "file" => entry_path.quote()));
         show_error!("{e}");
-        true
+        EntryOutcome::Done(true)
     } else {
         report_verbose_write_error(if is_dir {
             verbose_removed_directory(entry_path, options)
         } else {
             verbose_removed_file(entry_path, options)
         });
-        false
+        EntryOutcome::Done(false)
     }
 }
 
@@ -407,8 +416,9 @@ pub fn safe_remove_dir_recursive_impl(
     root_dev: u64,
     parent_dev: u64,
 ) -> bool {
-    // Read directory entries using safe traversal
-    let entries = match dir_fd.read_dir() {
+    // Read directory entries using safe traversal. The kernel already tells us
+    // what each entry is (d_type), so take that along.
+    let entries = match dir_fd.read_dir_with_types() {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             if !options.force {
@@ -423,107 +433,225 @@ pub fn safe_remove_dir_recursive_impl(
 
     let mut error = false;
 
+    // An fstatat per entry is only worth it when something below actually reads
+    // the result: a prompt needs the mode and the size, and --one-file-system
+    // and --preserve-root=all compare devices. Plain `rm -rf` needs none of
+    // that, and the directory read already said whether the entry is a
+    // directory.
+    let stat_needed = options.interactive != InteractiveMode::Never
+        || options.one_fs
+        || options.preserve_root_all;
+
     // Process each entry
-    for entry_name in entries {
+    for (entry_name, entry_type) in entries {
         let entry_path = path.join(&entry_name);
 
-        // Get metadata for the entry using fstatat
-        let entry_stat = match dir_fd.stat_at(&entry_name, SymlinkBehavior::NoFollow) {
-            Ok(stat) => stat,
-            Err(e) => {
-                error |= handle_error_with_force(e, &entry_path, options);
-                continue;
-            }
-        };
-
-        // Check if it's a directory
-        let is_dir = ((entry_stat.st_mode as libc::mode_t) & libc::S_IFMT) == libc::S_IFDIR;
-
-        if is_dir {
-            // st_dev's type varies by platform (i32 on macOS, u64 on Linux).
-            #[allow(clippy::unnecessary_cast)]
-            let entry_dev = entry_stat.st_dev as u64;
-
-            if options.one_fs && entry_dev != root_dev {
-                show_error!(
-                    "{}",
-                    translate!("rm-error-skipping-different-device", "file" => entry_path.quote())
-                );
-                error = true;
-                continue;
-            }
-
-            // --preserve-root=all compares against the immediate parent rather
-            // than the tree root, so a mount nested anywhere in the tree is
-            // caught even when --one-file-system is not in effect.
-            if options.preserve_root_all && entry_dev != parent_dev {
-                show_preserve_root_all_skip(&entry_path);
-                error = true;
-                continue;
-            }
-
-            // Ask user if they want to descend into this directory
-            if options.interactive == InteractiveMode::Always
-                && !is_dir_empty(&entry_path)
-                && !prompt_descend(&entry_path)
-            {
-                continue;
-            }
-
-            // Recursively remove subdirectory using safe traversal. rm never
-            // follows symlinks during recursion, so open with NoFollow: if an
-            // attacker swaps this just-stat'd directory for a symlink before the
-            // open, O_NOFOLLOW makes openat fail instead of descending off-tree
-            // and deleting unrelated files.
-            let child_dir_fd = match dir_fd.open_subdir(&entry_name, SymlinkBehavior::NoFollow) {
-                Ok(fd) => fd,
-                Err(e) => {
-                    // If we can't open the subdirectory for safe traversal,
-                    // try to handle it as best we can with safe operations
-                    if e.kind() == std::io::ErrorKind::PermissionDenied {
-                        error |= handle_permission_denied(
-                            dir_fd,
-                            entry_name.as_ref(),
-                            &entry_path,
-                            options,
-                        );
-                    } else {
-                        error |= handle_error_with_force(e, &entry_path, options);
-                    }
-                    continue;
-                }
-            };
-
-            let child_error = safe_remove_dir_recursive_impl(
+        let mut outcome = match is_dir_from_entry_type(entry_type, stat_needed) {
+            Some(is_dir) => remove_entry(
+                dir_fd,
+                &entry_name,
                 &entry_path,
-                &child_dir_fd,
+                None,
+                is_dir,
                 options,
                 root_dev,
-                entry_dev,
-            );
-            error |= child_error;
+                parent_dev,
+            ),
+            None => EntryOutcome::Recheck,
+        };
 
-            // Ask user permission if needed for this subdirectory
-            if !child_error
-                && options.interactive == InteractiveMode::Always
-                && !prompt_dir_with_mode(&entry_path, entry_stat.st_mode as libc::mode_t, options)
-            {
-                continue;
-            }
+        // Either there was no usable type, or we trusted one and the entry
+        // turned out to be something else. Stat it and decide again.
+        if matches!(outcome, EntryOutcome::Recheck) {
+            outcome = match dir_fd.stat_at(&entry_name, SymlinkBehavior::NoFollow) {
+                Ok(stat) => {
+                    let is_dir = is_dir_mode(stat.st_mode as libc::mode_t);
+                    remove_entry(
+                        dir_fd,
+                        &entry_name,
+                        &entry_path,
+                        Some(&stat),
+                        is_dir,
+                        options,
+                        root_dev,
+                        parent_dev,
+                    )
+                }
+                Err(e) => EntryOutcome::Done(handle_error_with_force(e, &entry_path, options)),
+            };
+        }
 
-            // Remove the now-empty subdirectory using safe unlinkat
-            if !child_error {
-                error |= handle_unlink(dir_fd, entry_name.as_ref(), &entry_path, true, options);
-            }
-        } else {
-            // Remove file - check if user wants to remove it first
-            if prompt_file_with_stat(&entry_path, &entry_stat, options) {
-                error |= handle_unlink(dir_fd, entry_name.as_ref(), &entry_path, false, options);
-            }
+        if let EntryOutcome::Done(entry_error) = outcome {
+            error |= entry_error;
         }
     }
 
     error
+}
+
+#[inline]
+#[cfg(not(target_os = "redox"))]
+fn is_dir_mode(mode: libc::mode_t) -> bool {
+    (mode & libc::S_IFMT) == libc::S_IFDIR
+}
+
+/// What happened while removing one directory entry.
+#[cfg(not(target_os = "redox"))]
+enum EntryOutcome {
+    /// Handled. `true` when an error was reported.
+    Done(bool),
+    /// The entry is not the type the directory read claimed, or it is already
+    /// gone. Stat it and try again.
+    Recheck,
+}
+
+/// Whether one entry can be handled from the directory read alone.
+///
+/// `Some(is_dir)` means no `fstatat` is needed. `None` means stat it, because
+/// either something below needs the full metadata, or the filesystem did not
+/// report a type at all (`DT_UNKNOWN`, which XFS with `ftype=0`, NFSv3,
+/// CIFS/SMB, 9p and several FUSE filesystems return). This is decided per
+/// entry, since one directory can mix known and unknown types.
+#[cfg(not(target_os = "redox"))]
+fn is_dir_from_entry_type(entry_type: Option<FileType>, stat_needed: bool) -> Option<bool> {
+    if stat_needed {
+        return None;
+    }
+    entry_type.map(FileType::is_directory)
+}
+
+/// Errors that only make sense when the entry is not the type the directory
+/// read claimed, or when it is already gone. Errno numbers differ per platform,
+/// so compare the raw values.
+#[cfg(not(target_os = "redox"))]
+fn entry_needs_recheck(e: &std::io::Error, expected_dir: bool) -> bool {
+    let Some(code) = e.raw_os_error() else {
+        return false;
+    };
+    if code == libc::ENOENT {
+        return true;
+    }
+    if expected_dir {
+        // openat(O_DIRECTORY | O_NOFOLLOW) on a file or on a symlink
+        code == libc::ENOTDIR || code == libc::ELOOP
+    } else {
+        // unlinkat() without AT_REMOVEDIR on a directory
+        code == libc::EISDIR || code == libc::EPERM
+    }
+}
+
+/// Remove one directory entry.
+///
+/// `entry_stat` is `None` when the type came from the directory read and no
+/// stat was done. In that case a type mismatch is still possible - `d_type` is
+/// a snapshot, the entry can change before we act on it, and a filesystem is
+/// free to report the wrong type - so the failures that reveal one return
+/// [`EntryOutcome::Recheck`] instead of a confusing raw error. With a stat in
+/// hand the behaviour is exactly what it was before.
+#[cfg(not(target_os = "redox"))]
+#[allow(clippy::too_many_arguments)]
+fn remove_entry(
+    dir_fd: &DirFd,
+    entry_name: &OsStr,
+    entry_path: &Path,
+    entry_stat: Option<&libc::stat>,
+    is_dir: bool,
+    options: &Options,
+    root_dev: u64,
+    parent_dev: u64,
+) -> EntryOutcome {
+    let trusting_entry_type = entry_stat.is_none();
+
+    if !is_dir {
+        // Remove file - check if user wants to remove it first. Without a stat
+        // there is nothing to prompt about, because prompting forces a stat.
+        let approved =
+            entry_stat.is_none_or(|stat| prompt_file_with_stat(entry_path, stat, options));
+        if !approved {
+            return EntryOutcome::Done(false);
+        }
+        return handle_unlink(
+            dir_fd,
+            entry_name,
+            entry_path,
+            false,
+            trusting_entry_type,
+            options,
+        );
+    }
+
+    // Both options below compare devices and therefore force a stat, so the
+    // fallback value here is never the one being compared.
+    // st_dev's type varies by platform (i32 on macOS, u64 on Linux).
+    #[allow(clippy::unnecessary_cast)]
+    let entry_dev = entry_stat.map_or(parent_dev, |s| s.st_dev as u64);
+
+    if options.one_fs && entry_dev != root_dev {
+        show_error!(
+            "{}",
+            translate!("rm-error-skipping-different-device", "file" => entry_path.quote())
+        );
+        return EntryOutcome::Done(true);
+    }
+
+    // --preserve-root=all compares against the immediate parent rather than the
+    // tree root, so a mount nested anywhere in the tree is caught even when
+    // --one-file-system is not in effect.
+    if options.preserve_root_all && entry_dev != parent_dev {
+        show_preserve_root_all_skip(entry_path);
+        return EntryOutcome::Done(true);
+    }
+
+    // Ask user if they want to descend into this directory
+    if options.interactive == InteractiveMode::Always
+        && !is_dir_empty(entry_path)
+        && !prompt_descend(entry_path)
+    {
+        return EntryOutcome::Done(false);
+    }
+
+    // Recursively remove subdirectory using safe traversal. rm never follows
+    // symlinks during recursion, so open with NoFollow: if an attacker swaps
+    // this entry for a symlink after we learned its type, O_NOFOLLOW makes
+    // openat fail instead of descending off-tree and deleting unrelated files.
+    // That holds whether the type came from d_type or from a stat, so using
+    // d_type does not weaken it.
+    let child_dir_fd = match dir_fd.open_subdir(entry_name, SymlinkBehavior::NoFollow) {
+        Ok(fd) => fd,
+        Err(e) => {
+            if trusting_entry_type && entry_needs_recheck(&e, true) {
+                return EntryOutcome::Recheck;
+            }
+            // If we can't open the subdirectory for safe traversal,
+            // try to handle it as best we can with safe operations
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return EntryOutcome::Done(handle_permission_denied(
+                    dir_fd, entry_name, entry_path, options,
+                ));
+            }
+            return EntryOutcome::Done(handle_error_with_force(e, entry_path, options));
+        }
+    };
+
+    let child_error =
+        safe_remove_dir_recursive_impl(entry_path, &child_dir_fd, options, root_dev, entry_dev);
+
+    if child_error {
+        return EntryOutcome::Done(true);
+    }
+
+    // Ask user permission if needed for this subdirectory. Interactive mode
+    // forces the stat, so the mode is available whenever this prompt runs.
+    if options.interactive == InteractiveMode::Always
+        && let Some(stat) = entry_stat
+        && !prompt_dir_with_mode(entry_path, stat.st_mode as libc::mode_t, options)
+    {
+        return EntryOutcome::Done(false);
+    }
+
+    // Remove the now-empty subdirectory using safe unlinkat. The type is
+    // confirmed by now: openat with O_DIRECTORY succeeded above.
+    handle_unlink(dir_fd, entry_name, entry_path, true, false, options)
 }
 
 #[cfg(target_os = "redox")]
@@ -537,4 +665,56 @@ pub fn safe_remove_dir_recursive_impl(
     // safe_traversal stat_at is not supported on Redox
     // This shouldn't be called on Redox, but provide a stub for compilation
     true // Return error
+}
+
+#[cfg(all(test, not(target_os = "redox")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_entry_type_falls_back_to_stat() {
+        // A filesystem that does not fill in d_type gives us no type, so the
+        // entry must be stat'ed even when nothing else asks for it.
+        assert_eq!(is_dir_from_entry_type(None, false), None);
+        assert_eq!(is_dir_from_entry_type(None, true), None);
+    }
+
+    #[test]
+    fn known_entry_type_skips_stat_only_when_nothing_needs_it() {
+        assert_eq!(
+            is_dir_from_entry_type(Some(FileType::Directory), false),
+            Some(true)
+        );
+        assert_eq!(
+            is_dir_from_entry_type(Some(FileType::RegularFile), false),
+            Some(false)
+        );
+        assert_eq!(
+            is_dir_from_entry_type(Some(FileType::Symlink), false),
+            Some(false)
+        );
+        // Prompts and the device-comparing options still need the stat.
+        assert_eq!(
+            is_dir_from_entry_type(Some(FileType::Directory), true),
+            None
+        );
+    }
+
+    #[test]
+    fn wrong_entry_type_asks_for_a_recheck() {
+        let err = |code| std::io::Error::from_raw_os_error(code);
+
+        // openat(O_DIRECTORY | O_NOFOLLOW) said the entry is not a directory.
+        assert!(entry_needs_recheck(&err(libc::ENOTDIR), true));
+        assert!(entry_needs_recheck(&err(libc::ELOOP), true));
+        // unlinkat() without AT_REMOVEDIR said the entry is a directory.
+        assert!(entry_needs_recheck(&err(libc::EISDIR), false));
+        // The entry is simply gone.
+        assert!(entry_needs_recheck(&err(libc::ENOENT), true));
+        assert!(entry_needs_recheck(&err(libc::ENOENT), false));
+        // Unrelated failures are reported, not retried.
+        assert!(!entry_needs_recheck(&err(libc::EACCES), true));
+        assert!(!entry_needs_recheck(&err(libc::EACCES), false));
+        assert!(!entry_needs_recheck(&err(libc::EROFS), false));
+    }
 }
