@@ -1763,3 +1763,52 @@ fn test_dash_hint_is_shell_escaped() {
         .fails_with_code(1)
         .stderr_contains("./'-a'$'\\t''b'\\''c'' to remove the file '-a'$'\\t''b'\\''c'.");
 }
+
+#[cfg(unix)]
+#[test]
+fn test_recursive_mixed_entry_types() {
+    // The removal now trusts the entry type the directory read reports, so make
+    // sure every kind of entry in one directory is still handled.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("tree");
+    at.mkdir("tree/sub");
+    at.touch("tree/sub/file");
+    at.touch("tree/file");
+    at.relative_symlink_file("file", "tree/link");
+
+    ucmd.args(&["-r", "-f", "tree"]).succeeds().no_output();
+    assert!(!at.dir_exists("tree"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_recursive_symlink_to_directory_is_not_followed() {
+    // A symbolic link to a directory must be removed as a link; the directory
+    // it points at has to survive.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("outside");
+    at.touch("outside/keep");
+    at.mkdir("tree");
+    at.relative_symlink_dir("../outside", "tree/link");
+
+    ucmd.args(&["-r", "-f", "tree"]).succeeds().no_output();
+    assert!(!at.dir_exists("tree"));
+    assert!(at.file_exists("outside/keep"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_recursive_write_protected_file_still_prompts() {
+    // Without -f a write-protected file is still stat'ed and prompted for.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("d");
+    at.touch("d/protected");
+    at.set_mode("d/protected", 0o0444);
+
+    // Answering "no" keeps the file, so removing the directory fails after it.
+    ucmd.args(&["---presume-input-tty", "-r", "d"])
+        .pipe_in("n\n")
+        .fails()
+        .stderr_contains("remove write-protected regular empty file 'd/protected'?");
+    assert!(at.file_exists("d/protected"));
+}

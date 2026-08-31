@@ -666,7 +666,11 @@ fn remove_dir_recursive(
     // a directory and we don't want to recurse. In particular, this
     // avoids an infinite recursion in the case of a link to the current
     // directory, like `ln -s . link`.
-    if !path.is_dir() || path.is_symlink() {
+    //
+    // One lstat answers both questions: a symbolic link is never a directory
+    // here, so `!is_dir()` also covers a link pointing at a directory. If the
+    // lstat itself fails, fall through and let `remove_file` report it.
+    if !fs::symlink_metadata(path).is_ok_and(|md| md.is_dir()) {
         return remove_file(path, options, progress_bar);
     }
 
