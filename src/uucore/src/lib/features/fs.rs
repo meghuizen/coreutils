@@ -619,6 +619,20 @@ pub fn dir_strip_dot_for_creation(path: &Path) -> PathBuf {
     }
 }
 
+/// Metadata for `path`, following a final symlink only when `follow` is true.
+///
+/// `follow: true` is [`Path::metadata`] (stat), which describes the file a
+/// symlink points at. `follow: false` is [`Path::symlink_metadata`] (lstat),
+/// which describes the symlink itself.
+pub fn get_metadata(path: impl AsRef<Path>, follow: bool) -> IOResult<fs::Metadata> {
+    let path = path.as_ref();
+    if follow {
+        path.metadata()
+    } else {
+        path.symlink_metadata()
+    }
+}
+
 /// Checks if `p1` and `p2` are the same file.
 /// If error happens when trying to get files' metadata, returns false
 pub fn paths_refer_to_same_file<P: AsRef<Path>>(p1: P, p2: P, dereference: bool) -> bool {
@@ -1449,5 +1463,37 @@ mod tests {
 
         // Non-existent file
         assert!(are_files_identical(file1.path(), "non_existent_file_path").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_get_metadata_follows_only_when_asked() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        fs::write(&target, b"hello").unwrap();
+        unix::fs::symlink(&target, &link).unwrap();
+
+        // follow: the metadata describes the target, like Path::metadata
+        let followed = get_metadata(&link, true).unwrap();
+        assert!(!followed.file_type().is_symlink());
+        assert!(followed.is_file());
+        assert_eq!(followed.len(), link.metadata().unwrap().len());
+
+        // no follow: the metadata describes the link, like Path::symlink_metadata
+        let not_followed = get_metadata(&link, false).unwrap();
+        assert!(not_followed.file_type().is_symlink());
+        assert_eq!(not_followed.len(), link.symlink_metadata().unwrap().len());
+
+        // a dangling symlink can only be described without following
+        let dangling = dir.path().join("dangling");
+        unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        assert!(get_metadata(&dangling, true).is_err());
+        assert!(
+            get_metadata(&dangling, false)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }

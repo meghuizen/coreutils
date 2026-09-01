@@ -26,6 +26,8 @@ use std::os::unix::fs::MetadataExt;
 use uucore::display::Quotable;
 use uucore::error::{UResult, USimpleError};
 use uucore::format_usage;
+#[cfg(not(target_os = "wasi"))]
+use uucore::fs::get_metadata;
 #[cfg(not(any(windows, target_os = "wasi")))]
 use uucore::process::{getegid, geteuid};
 
@@ -401,11 +403,7 @@ fn path(path: &OsStr, condition: &PathCondition) -> bool {
         }
     };
 
-    let metadata = if condition == &PathCondition::SymLink {
-        fs::symlink_metadata(path)
-    } else {
-        fs::metadata(path)
-    };
+    let metadata = get_metadata(path, condition != &PathCondition::SymLink);
 
     let Ok(metadata) = metadata else {
         return false;
@@ -439,11 +437,7 @@ fn path(path: &OsStr, condition: &PathCondition) -> bool {
 fn path(path: &OsStr, condition: &PathCondition) -> bool {
     use crate::platform::{is_executable, is_readable, is_writable, owned_by_current_token};
 
-    let metadata = if condition == &PathCondition::SymLink {
-        fs::symlink_metadata(path)
-    } else {
-        fs::metadata(path)
-    };
+    let metadata = get_metadata(path, condition != &PathCondition::SymLink);
 
     let Ok(metadata) = metadata else {
         return false;
