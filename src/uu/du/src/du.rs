@@ -214,16 +214,21 @@ impl Stat {
 
         let blocks = safe_metadata.blocks();
 
-        // The fd gave us everything except the timestamp, so only --time needs
-        // to look at the path again, and then only for that one field.
+        // Every field below comes from the fstat on the descriptor we already
+        // hold, so it describes that directory and nothing else. Birth time is
+        // the one exception: struct stat does not carry it, so it needs a
+        // second look at the path. That one follows symlinks, because the
+        // descriptor was opened following them too, and the rest of this Stat
+        // therefore describes the target.
         let latest_time = match time {
-            Some(time) => {
+            Some(MetadataTimeField::Birth) => {
                 let mask = StatMask {
-                    time: Some(time),
+                    time: Some(MetadataTimeField::Birth),
                     ..StatMask::default()
                 };
-                masked_stat::stat(full_path, Follow::No, mask)?.time
+                masked_stat::stat(full_path, Follow::Yes, mask)?.time
             }
+            Some(time) => safe_metadata.time(time),
             None => None,
         };
 
@@ -363,19 +368,6 @@ fn read_block_size(s: Option<&str>, diag_args: Option<&[OsString]>) -> UResult<u
 }
 
 #[cfg(all(unix, not(target_os = "redox")))]
-fn time_from_raw_stat(
-    entry_stat: &uucore::safe_traversal::Metadata,
-    time: MetadataTimeField,
-) -> Option<SystemTime> {
-    match time {
-        MetadataTimeField::Modification => entry_stat.modified(),
-        MetadataTimeField::Access => entry_stat.accessed(),
-        MetadataTimeField::Change => entry_stat.changed(),
-        MetadataTimeField::Birth => None,
-    }
-}
-
-#[cfg(all(unix, not(target_os = "redox")))]
 // Implement safe_du on Unix (except Redox which lacks full stat support)
 // This is done for TOCTOU safety
 fn safe_du(
@@ -504,9 +496,7 @@ fn safe_du(
         });
 
         let safe_metadata = uucore::safe_traversal::Metadata::from_stat(entry_stat);
-        let latest_time = options
-            .time
-            .and_then(|time| time_from_raw_stat(&safe_metadata, time));
+        let latest_time = options.time.and_then(|time| safe_metadata.time(time));
 
         // For safe traversal, we need to handle stats differently
         // We can't use std::fs::Metadata since that requires the full path

@@ -31,6 +31,8 @@ use nix::sys::stat::{FchmodatFlags, FileStat, Mode, fchmodat, fstatat, mkdirat};
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, fchownat, unlinkat};
 use os_display::Quotable;
 
+#[cfg(feature = "fsext")]
+use crate::fsext::MetadataTimeField;
 use crate::translate;
 
 /// Enum to specify symlink following behavior.
@@ -787,6 +789,24 @@ impl Metadata {
     pub fn changed(&self) -> Option<SystemTime> {
         Self::time_from_secs_nsecs(self.ctime(), self.ctime_nsec())
     }
+
+    /// The timestamp `field` names, read out of this stat.
+    ///
+    /// The stat came from a file descriptor or from a `*at` call anchored to
+    /// one, so the answer describes that file and not whatever the path names
+    /// by the time it is asked again.
+    ///
+    /// [`MetadataTimeField::Birth`] is always `None`: `struct stat` has no
+    /// birth time. A caller that wants it has to look the path up again.
+    #[cfg(feature = "fsext")]
+    pub fn time(&self, field: MetadataTimeField) -> Option<SystemTime> {
+        match field {
+            MetadataTimeField::Modification => self.modified(),
+            MetadataTimeField::Access => self.accessed(),
+            MetadataTimeField::Change => self.changed(),
+            MetadataTimeField::Birth => None,
+        }
+    }
 }
 
 // Add MetadataExt trait implementation for compatibility
@@ -1156,6 +1176,37 @@ mod tests {
         let file_info = FileInfo::from_stat(&stat);
         assert_eq!(file_info.device(), stat.st_dev as u64);
         assert_eq!(file_info.inode(), stat.st_ino as u64);
+    }
+
+    /// Every timestamp `Metadata::time` answers must match what `std` reports
+    /// for the same file, and birth time must be absent rather than wrong.
+    #[test]
+    #[cfg(feature = "fsext")]
+    fn test_metadata_time_matches_std() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("test_file");
+        fs::write(&file_path, "test content").unwrap();
+
+        let dir_fd = DirFd::open(temp_dir.path(), SymlinkBehavior::Follow).unwrap();
+        let stat = dir_fd
+            .stat_at(OsStr::new("test_file"), SymlinkBehavior::Follow)
+            .unwrap();
+        let metadata = Metadata::from_stat(stat);
+        let std_metadata = fs::metadata(&file_path).unwrap();
+
+        assert_eq!(
+            metadata.time(MetadataTimeField::Modification),
+            Some(std_metadata.modified().unwrap())
+        );
+        assert_eq!(
+            metadata.time(MetadataTimeField::Access),
+            Some(std_metadata.accessed().unwrap())
+        );
+        assert_eq!(
+            metadata.time(MetadataTimeField::Change),
+            crate::fsext::metadata_get_time(&std_metadata, MetadataTimeField::Change)
+        );
+        assert_eq!(metadata.time(MetadataTimeField::Birth), None);
     }
 
     #[test]

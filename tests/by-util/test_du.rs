@@ -1295,6 +1295,49 @@ fn test_du_time_directory_nested() {
     assert!(stdout.contains("2023-01-01 00:00\td\n"), "{stdout}");
 }
 
+/// `--time=atime` inside a directory is answered from the stat the traversal
+/// already holds for each entry, the same stat the size and the inode come
+/// from. Only the default mtime was covered before.
+#[cfg(all(unix, feature = "touch"))]
+#[test]
+fn test_du_time_atime_directory() {
+    let ts = TestScenario::new(util_name!());
+    let at = &ts.fixtures;
+
+    at.mkdir("d");
+    at.touch("d/old");
+    at.touch("d/new");
+
+    // The directory's own atime is backdated too, so that the time reported for
+    // it can only have come from the newest child.
+    for (path, stamp) in [
+        ("d/old", "202001010000"),
+        ("d/new", "202301010000"),
+        ("d", "201901010000"),
+    ] {
+        ts.ccmd("touch")
+            .env("TZ", "UTC")
+            .arg("-a")
+            .arg("-t")
+            .arg(stamp)
+            .arg(at.plus(path))
+            .succeeds();
+    }
+
+    let result = ts
+        .ucmd()
+        .env("TZ", "UTC")
+        .arg("--time=atime")
+        .arg("-a")
+        .arg("d")
+        .succeeds();
+    let stdout = result.stdout_str();
+
+    assert!(stdout.contains("2020-01-01 00:00\td/old\n"), "{stdout}");
+    assert!(stdout.contains("2023-01-01 00:00\td/new\n"), "{stdout}");
+    assert!(stdout.contains("2023-01-01 00:00\td\n"), "{stdout}");
+}
+
 /// A nested directory whose own mtime is the newest thing in its subtree still
 /// reports that time, and it still propagates to the parent.
 #[cfg(feature = "touch")]
