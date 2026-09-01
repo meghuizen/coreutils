@@ -20,7 +20,7 @@ use crate::platform::Writer;
 use crate::strategy::{NumberType, Strategy, StrategyError};
 use clap::{ArgMatches, parser::ValueSource};
 use std::ffi::{OsStr, OsString};
-use std::fs::{File, metadata};
+use std::fs::File;
 use std::io;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write, stdin};
 use std::path::Path;
@@ -423,11 +423,11 @@ fn custom_write_all<T: Write>(
 /// * l/K/N   output Kth of N to stdout without splitting lines/records
 ///
 /// For most files the size will be determined by either reading entire file content into a buffer
-/// or by `len()` function of [`std::fs::metadata`].
+/// or by `len()` on the metadata of an open descriptor.
 ///
 /// However, for some files which report filesystem metadata size that does not match
 /// their actual content size, we will need to attempt to find the end of file
-/// with direct `seek()` on [`std::fs::File`].
+/// with direct `seek()` on that same descriptor.
 ///
 /// For STDIN stream - read into a buffer up to a limit
 /// If input stream does not EOF before that - return an error
@@ -471,8 +471,9 @@ fn get_input_size(
         ))
     } else {
         // Could be that file size is larger than set read limit
-        // Get the file size from filesystem metadata
-        let metadata = metadata(Path::new(input))?;
+        // Open the file and take its size from that descriptor, so the size
+        // and the `seek()` below cannot describe two different files
+        let (mut tmp_fd, metadata) = uucore::fs::open_and_stat(Path::new(input))?;
         let metadata_size = metadata.len();
         if num_bytes <= metadata_size {
             Ok(metadata_size)
@@ -481,7 +482,6 @@ fn get_input_size(
             // which report filesystem metadata size that does not match
             // their actual content size
             // Attempt direct `seek()` for the end of a file
-            let mut tmp_fd = File::open(Path::new(input))?;
             let end = tmp_fd.seek(SeekFrom::End(0))?;
             if end > 0 {
                 Ok(end)
