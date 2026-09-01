@@ -27,7 +27,7 @@ use uucore::fs::{are_files_identical, dir_strip_dot_for_creation};
 use uucore::perms::{Verbosity, VerbosityLevel, wrap_chown};
 use uucore::process::{getegid, geteuid};
 #[cfg(unix)]
-use uucore::safe_traversal::{DirFd, SymlinkBehavior, create_dir_all_safe};
+use uucore::safe_traversal::{DirFd, FileInfo, SymlinkBehavior, create_dir_all_safe};
 #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
 use uucore::selinux::{
     SeLinuxError, contexts_differ, get_selinux_security_context, is_selinux_enabled,
@@ -772,11 +772,8 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
             return copy_files_into_dir(sources, &target, b);
         }
 
-        if b.backup_mode.ne(&BackupMode::None)
-            && let Ok(to_abs) = target.canonicalize()
-            && source.canonicalize()? == to_abs
-        {
-            return Err(InstallError::SameFile(source.clone(), target.clone()).into());
+        if b.backup_mode.ne(&BackupMode::None) {
+            refuse_same_entry(source, &target)?;
         }
 
         if is_valid_target(&target) {
@@ -938,6 +935,20 @@ fn perform_backup(from: &Path, to: &Path, b: &Behavior) -> UResult<Option<PathBu
     }
 }
 
+/// Refuse to install `from` over `to` when both name the same directory entry.
+///
+/// Paths are compared after resolving symlinks. Two hard links to one inode are
+/// *not* the same entry: the destination name is unlinked before the copy
+/// starts, so the source inode survives, and GNU install allows that case too.
+fn refuse_same_entry(from: &Path, to: &Path) -> UResult<()> {
+    if let Ok(to_abs) = to.canonicalize()
+        && from.canonicalize()? == to_abs
+    {
+        return Err(InstallError::SameFile(from.to_path_buf(), to.to_path_buf()).into());
+    }
+    Ok(())
+}
+
 /// Copy a file using directory file descriptor for safe traversal.
 ///
 /// This is the fd-based counterpart to `copy_file`. It prevents symlink race
@@ -952,15 +963,13 @@ fn perform_backup(from: &Path, to: &Path, b: &Behavior) -> UResult<Option<PathBu
 fn copy_file_safe(from: &Path, to_parent_fd: &DirFd, to_filename: &std::ffi::OsStr) -> UResult<()> {
     let from_meta = metadata(from)?;
 
-    // Check if source and destination are the same file
-    if let Ok(to_stat) = to_parent_fd.stat_at(to_filename, SymlinkBehavior::Follow) {
-        // st_dev and st_ino types vary by platform (i32/u32 on macOS, u64 on Linux)
-        #[allow(clippy::unnecessary_cast)]
-        if from_meta.dev() == to_stat.st_dev as u64 && from_meta.ino() == to_stat.st_ino as u64 {
-            return Err(
-                InstallError::SameFile(from.to_path_buf(), PathBuf::from(to_filename)).into(),
-            );
-        }
+    // Check if source and destination are the same file. The destination is
+    // stat'ed through the parent directory descriptor, so a rename in between
+    // cannot point the check at another file.
+    if let Ok(to_meta) = to_parent_fd.metadata_at(to_filename, SymlinkBehavior::Follow)
+        && to_meta.file_info() == FileInfo::new(from_meta.dev(), from_meta.ino())
+    {
+        return Err(InstallError::SameFile(from.to_path_buf(), PathBuf::from(to_filename)).into());
     }
 
     let mut src = File::open(from)?;
@@ -984,11 +993,7 @@ fn copy_file_safe(from: &Path, to_parent_fd: &DirFd, to_filename: &std::ffi::OsS
 ///
 fn copy_file(from: &Path, to: &Path) -> UResult<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    if let Ok(to_abs) = to.canonicalize()
-        && from.canonicalize()? == to_abs
-    {
-        return Err(InstallError::SameFile(from.to_path_buf(), to.to_path_buf()).into());
-    }
+    refuse_same_entry(from, to)?;
 
     if to.is_dir() && !from.is_dir() {
         return Err(
