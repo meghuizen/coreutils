@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use uucore::display::Quotable;
 use uucore::error::{FromIo, UResult, USimpleError};
+use uucore::fs::get_metadata;
 #[cfg(target_os = "linux")]
 use uucore::libc;
 use uucore::parser::shortcut_value_parser::ShortcutValueParser;
@@ -476,11 +477,7 @@ fn touch_file(
         path.as_os_str()
     };
 
-    let metadata_result = if opts.no_deref {
-        path.symlink_metadata()
-    } else {
-        path.metadata()
-    };
+    let metadata_result = get_metadata(path, !opts.no_deref);
 
     if let Err(e) = metadata_result {
         if e.kind() != ErrorKind::NotFound {
