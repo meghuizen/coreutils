@@ -2273,6 +2273,72 @@ fn test_install_same_file() {
 }
 
 #[test]
+fn test_install_same_file_via_two_relative_paths() {
+    // The check compares the entries the paths resolve to, not the strings.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("d");
+    at.touch("d/file");
+
+    ucmd.arg("d/file")
+        .arg("d/../d/file")
+        .fails()
+        .stderr_contains("'d/file' and 'd/../d/file' are the same file");
+}
+
+#[test]
+// Android denies hard links on the filesystem backing the test directory.
+#[cfg(not(target_os = "android"))]
+fn test_install_over_hard_link_of_source() {
+    // Two hard links to one inode are different directory entries. install
+    // unlinks the destination name before creating it, so the source inode
+    // survives and GNU allows this; it must not be reported as the same file.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.write("a", "source content");
+    at.hard_link("a", "b");
+
+    ucmd.arg("a").arg("b").succeeds().no_output();
+    assert_eq!(at.read("a"), "source content");
+    assert_eq!(at.read("b"), "source content");
+}
+
+#[test]
+// Android denies hard links on the filesystem backing the test directory.
+#[cfg(not(target_os = "android"))]
+fn test_install_backup_over_hard_link_of_source() {
+    // Same as above, with the backup-mode guard in play.
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.write("a", "source content");
+    at.hard_link("a", "b");
+
+    scene
+        .ucmd()
+        .arg("--backup=simple")
+        .arg("a")
+        .arg("b")
+        .succeeds();
+    assert_eq!(at.read("a"), "source content");
+    assert_eq!(at.read("b"), "source content");
+    assert_eq!(at.read("b~"), "source content");
+}
+
+#[test]
+fn test_install_backup_same_file_via_two_relative_paths() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.mkdir("d");
+    at.touch("d/file");
+
+    scene
+        .ucmd()
+        .arg("--backup=simple")
+        .arg("d/file")
+        .arg("d/../d/file")
+        .fails()
+        .stderr_contains("are the same file");
+}
+
+#[test]
 fn test_install_symlink_same_file() {
     let (at, mut ucmd) = at_and_ucmd!();
     let file = "file";
