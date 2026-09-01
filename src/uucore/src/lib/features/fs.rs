@@ -212,6 +212,23 @@ impl Hash for FileInformation {
     }
 }
 
+/// Open `path` and describe the file that was actually opened.
+///
+/// The metadata comes from the descriptor, so it cannot describe a different
+/// file than the one that will be read. Only for callers that were going to
+/// open the file anyway: opening has side effects a stat does not - a FIFO
+/// blocks until a writer appears.
+///
+/// The `io::Error` is returned unchanged. What `File::open` reports differs per
+/// platform and per file type - opening a directory succeeds on Linux and fails
+/// on Windows, a unix socket fails with `ENXIO` - so turning it into a message
+/// is left to the caller.
+pub fn open_and_stat(path: &Path) -> IOResult<(fs::File, fs::Metadata)> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    Ok((file, metadata))
+}
+
 /// Controls how symbolic links should be handled when canonicalizing a path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MissingHandling {
@@ -1449,5 +1466,58 @@ mod tests {
 
         // Non-existent file
         assert!(are_files_identical(file1.path(), "non_existent_file_path").is_err());
+    }
+
+    #[test]
+    fn test_open_and_stat_matches_file_metadata() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        let mut temp = NamedTempFile::new().unwrap();
+        temp.write_all(b"hello world").unwrap();
+        temp.flush().unwrap();
+
+        let (file, metadata) = open_and_stat(temp.path()).unwrap();
+        let from_handle = file.metadata().unwrap();
+
+        assert_eq!(metadata.len(), from_handle.len());
+        assert_eq!(metadata.len(), 11);
+        assert_eq!(metadata.is_file(), from_handle.is_file());
+        assert!(
+            FileInformation::from_file(&file).unwrap()
+                == FileInformation::from_path(temp.path(), true).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_open_and_stat_missing_path_matches_file_open() {
+        use tempfile::NamedTempFile;
+
+        // A path built from a temporary file that is then removed, so nothing
+        // can exist at it.
+        let temp = NamedTempFile::new().unwrap();
+        let missing = temp.path().to_path_buf();
+        drop(temp);
+
+        let helper_error = open_and_stat(&missing).unwrap_err();
+        let direct_error = fs::File::open(&missing).unwrap_err();
+
+        assert_eq!(helper_error.kind(), direct_error.kind());
+        assert_eq!(helper_error.raw_os_error(), direct_error.raw_os_error());
+    }
+
+    #[test]
+    fn test_open_and_stat_file_is_still_readable() {
+        use std::io::{Read, Write};
+        use tempfile::NamedTempFile;
+
+        let mut temp = NamedTempFile::new().unwrap();
+        temp.write_all(b"hello world").unwrap();
+        temp.flush().unwrap();
+
+        let (mut file, _metadata) = open_and_stat(temp.path()).unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "hello world");
     }
 }
