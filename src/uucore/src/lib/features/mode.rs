@@ -9,6 +9,7 @@
 
 use std::fmt::{self, Display};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 #[cfg(windows)]
 use libc::umask;
@@ -355,10 +356,24 @@ pub fn parse(mode_string: &str, considering_dir: bool, umask: u32) -> Result<u32
     parse_chmod(0, mode_string, considering_dir, umask)
 }
 
+/// The umask of this process, read once and then remembered.
+///
+/// There is no portable way to read the umask without changing it: the value
+/// is read by setting the umask to 0, keeping what the old value was, and
+/// setting it back. That leaves the process umask at 0 for a moment, so a file
+/// another thread creates in that moment is created with the wrong
+/// permissions. Reading the value once instead of once per file opens that
+/// window once per process.
+///
+/// This is only correct because no utility here changes its own umask after
+/// startup. A caller that sets its own umask must not use this helper: it
+/// would keep seeing the value from before the change.
 pub fn get_umask() -> u32 {
-    // There's no portable way to read the umask without changing it.
-    // We have to replace it and then quickly set it back, hopefully before
-    // some other thread is affected.
+    static UMASK: OnceLock<u32> = OnceLock::new();
+    *UMASK.get_or_init(read_umask)
+}
+
+fn read_umask() -> u32 {
     // On modern Linux kernels the current umask could instead be read
     // from /proc/self/status. But that's a lot of work.
     #[cfg(unix)]
@@ -390,8 +405,20 @@ pub fn get_umask() -> u32 {
 #[cfg(test)]
 mod tests {
 
+    use super::get_umask;
     use super::parse;
     use super::parse_chmod;
+    use super::read_umask;
+
+    #[test]
+    fn test_get_umask_is_stable_and_leaves_the_umask_alone() {
+        // A fresh read still finds the same umask, so the first read put it
+        // back...
+        let mask = get_umask();
+        assert_eq!(mask, read_umask());
+        // ...and every later call answers from the remembered value.
+        assert_eq!(mask, get_umask());
+    }
 
     #[test]
     fn test_chmod_symbolic_modes() {
