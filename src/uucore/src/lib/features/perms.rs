@@ -10,6 +10,8 @@
 use crate::display::Quotable;
 use crate::error::{UResult, USimpleError, strip_errno};
 pub use crate::features::entries;
+// `get_metadata` lives in `fs` now; kept here under its old name for callers.
+pub use crate::features::fs::get_metadata;
 use crate::{show_error, translate};
 
 use thiserror::Error;
@@ -274,14 +276,6 @@ fn is_root(path: &Path, would_traverse_symlink: bool) -> bool {
     }
 
     false
-}
-
-pub fn get_metadata(file: &Path, follow: bool) -> std::io::Result<Metadata> {
-    if follow {
-        file.metadata()
-    } else {
-        file.symlink_metadata()
-    }
 }
 
 impl ChownExecutor {

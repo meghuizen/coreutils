@@ -177,7 +177,7 @@ i18n-datetime = [
   "jiff",
 ]
 mode = ["libc"]
-perms = ["entries", "libc", "walkdir"]
+perms = ["entries", "fs", "libc", "walkdir"]
 buf-copy = []
 parser-num = ["extendedbigdecimal", "num-traits"]
 parser-size = ["parser-num", "procfs"]
