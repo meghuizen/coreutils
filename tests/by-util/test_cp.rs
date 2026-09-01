@@ -256,6 +256,19 @@ fn test_cp_same_file() {
 }
 
 #[test]
+fn test_cp_same_file_via_two_relative_paths() {
+    // The check compares the entries the paths resolve to, not the strings.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("d");
+    at.touch("d/a");
+
+    ucmd.arg("d/a")
+        .arg("d/../d/a")
+        .fails_with_code(1)
+        .stderr_contains("'d/a' and 'd/../d/a' are the same file");
+}
+
+#[test]
 fn test_cp_multiple_files_target_is_file() {
     new_ucmd!()
         .arg(TEST_HELLO_WORLD_SOURCE)

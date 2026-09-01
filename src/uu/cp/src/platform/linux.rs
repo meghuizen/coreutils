@@ -14,6 +14,7 @@ use std::path::Path;
 
 use uucore::buf_copy;
 use uucore::display::Quotable;
+use uucore::fs::{FileInformation, infos_refer_to_same_file};
 use uucore::safe_copy::{create_dest_restrictive, open_source};
 use uucore::translate;
 
@@ -108,10 +109,10 @@ fn clone(
 
 /// Whether `path` still resolves to the inode behind `file`.
 fn path_still_refers_to(path: &Path, file: &File) -> bool {
-    let (Ok(current), Ok(opened)) = (path.symlink_metadata(), file.metadata()) else {
-        return false;
-    };
-    current.dev() == opened.dev() && current.ino() == opened.ino()
+    infos_refer_to_same_file(
+        FileInformation::from_path(path, false),
+        FileInformation::from_file(file),
+    )
 }
 
 /// Checks whether a file contains any non null bytes i.e. any byte != 0x0
