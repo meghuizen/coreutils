@@ -39,12 +39,13 @@ use libc::{getgrgid, getgrnam};
 use libc::{getpwnam, getpwuid, group, passwd};
 use libc::{gid_t, uid_t};
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io::Error as IOError;
 use std::io::ErrorKind;
 use std::io::Result as IOResult;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 unsafe extern "C" {
     /// From: `<https://man7.org/linux/man-pages/man3/getgrouplist.3.html>`
@@ -309,14 +310,60 @@ macro_rules! f {
 f!(getpwnam, getpwuid, uid_t, Passwd);
 f!(getgrnam, getgrgid, gid_t, Group);
 
-#[inline]
-pub fn uid2usr(id: uid_t) -> IOResult<String> {
-    Passwd::locate(id).map(|p| p.name)
+// Remembered results of the id -> name lookups below, so that a utility which
+// asks about the same id for every file only asks the system once.
+//
+// `None` is a name that does not exist. Misses are remembered too: a tree owned
+// by a deleted uid would otherwise pay for a failed lookup per file, and a
+// failed lookup is as expensive as a successful one.
+//
+// Lock order, which a future editor must not break: these two mutexes are
+// always taken *before* PW_LOCK and never while PW_LOCK is held. `uid2usr` and
+// `gid2grp` hold their table while calling `locate`, which takes PW_LOCK; a
+// path that took PW_LOCK first and then one of these tables would deadlock.
+static UID_CACHE: Mutex<BTreeMap<uid_t, Option<String>>> = Mutex::new(BTreeMap::new());
+static GID_CACHE: Mutex<BTreeMap<gid_t, Option<String>>> = Mutex::new(BTreeMap::new());
+
+/// Lock a name table, ignoring poisoning: a panic elsewhere cannot leave a map
+/// of names in a state that matters here.
+///
+/// Never call this while holding PW_LOCK; see the lock order above.
+fn lock<K>(
+    cache: &Mutex<BTreeMap<K, Option<String>>>,
+) -> MutexGuard<'_, BTreeMap<K, Option<String>>> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The user name for `id`, or a `NotFound` error if the password database has
+/// no entry for it.
+///
+/// The answer is remembered for the rest of the process. If the password
+/// database changes while a long run such as `chown -R -v` is printing, the
+/// output keeps showing the name from the first lookup. That is fine for a
+/// single command, but this must not be used by anything long-running.
+#[inline]
+pub fn uid2usr(id: uid_t) -> IOResult<String> {
+    let mut cache = lock(&UID_CACHE);
+    let name = cache
+        .entry(id)
+        .or_insert_with(|| Passwd::locate(id).map(|p| p.name).ok())
+        .clone();
+    name.ok_or_else(|| IOError::new(ErrorKind::NotFound, format!("No such id: {id}")))
+}
+
+/// The group name for `id`, or a `NotFound` error if the group database has no
+/// entry for it.
+///
+/// Remembered for the rest of the process, with the same caveat as
+/// [`uid2usr`].
 #[inline]
 pub fn gid2grp(id: gid_t) -> IOResult<String> {
-    Group::locate(id).map(|p| p.name)
+    let mut cache = lock(&GID_CACHE);
+    let name = cache
+        .entry(id)
+        .or_insert_with(|| Group::locate(id).map(|p| p.name).ok())
+        .clone();
+    name.ok_or_else(|| IOError::new(ErrorKind::NotFound, format!("No such id: {id}")))
 }
 
 #[inline]
@@ -345,6 +392,34 @@ mod test {
         assert_eq!(sort_groups(vec![1, 2, 3], 2), vec![2, 1, 3]);
         assert_eq!(sort_groups(vec![1, 2, 3], 1), vec![1, 2, 3]);
         assert_eq!(sort_groups(vec![1, 2, 3], 0), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn test_uid2usr_remembers_names() {
+        // Whatever the first lookup answered must be what the cache holds, and
+        // what every later call answers.
+        if let Ok(name) = uid2usr(0) {
+            assert_eq!(lock(&UID_CACHE).get(&0), Some(&Some(name.clone())));
+            assert_eq!(uid2usr(0).ok(), Some(name));
+        }
+    }
+
+    #[test]
+    fn test_uid2usr_remembers_missing_ids() {
+        // An id with no passwd entry must be remembered as missing, so that a
+        // tree owned by a deleted user does not repeat the failed lookup.
+        let missing = 0x7fff_fff0;
+        assert!(uid2usr(missing).is_err());
+        assert_eq!(lock(&UID_CACHE).get(&missing), Some(&None));
+        assert!(uid2usr(missing).is_err());
+    }
+
+    #[test]
+    fn test_gid2grp_remembers_missing_ids() {
+        let missing = 0x7fff_fff1;
+        assert!(gid2grp(missing).is_err());
+        assert_eq!(lock(&GID_CACHE).get(&missing), Some(&None));
+        assert!(gid2grp(missing).is_err());
     }
 
     #[test]
